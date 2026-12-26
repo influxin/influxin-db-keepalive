@@ -1,0 +1,67 @@
+name: keepalive
+
+# Keeps the Influxin Supabase project (influxin-dev, free plan) from being paused for inactivity.
+# Supabase pauses a Free project that has too few user database queries over a week, and a paused
+# project takes the admin panel and the app down until it is restored by hand. A real read through
+# the Data API counts as a user query, so this reads one row a few times a day.
+#
+# Public repository holding nothing but this workflow and the README: no source, no secrets.
+# The key below is the project's publishable key, the same one the app and admin panel ship with.
+on:
+  schedule:
+    - cron: '0 */4 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: keepalive
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: read one row through the Data API
+        env:
+          BASE: https://afowymuonmdsmhjkuzll.supabase.co
+          KEY: sb_publishable_3VjeXrAuoOB87aFIoVhTtQ_9GdJWmpN
+        run: |
+          set -euo pipefail
+          code=000
+          for table in categories profiles app_settings; do
+            for attempt in 1 2 3; do
+              code=$(curl -sS -o /tmp/body -w '%{http_code}' --max-time 30 \
+                "$BASE/rest/v1/$table?select=id&limit=1" \
+                -H "apikey: $KEY" -H "Authorization: Bearer $KEY" || echo 000)
+              echo "GET /rest/v1/$table attempt $attempt -> HTTP $code"
+              head -c 200 /tmp/body 2>/dev/null; echo
+              if [ "$code" = "200" ] || [ "$code" = "206" ]; then
+                echo "database answered; project counts as active"
+                exit 0
+              fi
+              sleep 20
+            done
+          done
+          echo "::error::Supabase data API did not answer 200 (last HTTP $code) - the project may be paused"
+          exit 1
+
+      # GitHub disables scheduled workflows in a repository with no activity for 60 days, so the
+      # repository gets one commit a month to keep this schedule alive on its own.
+      - name: monthly heartbeat commit
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ "$(date -u +%d)" != "01" ]; then echo "not the 1st of the month; no heartbeat needed"; exit 0; fi
+          git clone --depth 1 "https://x-access-token:$GH_TOKEN@github.com/${{ github.repository }}.git" /tmp/repo
+          cd /tmp/repo
+          date -u +%FT%TZ > heartbeat.txt
+          git config user.name "influxin-keepalive"
+          git config user.email "actions@users.noreply.github.com"
+          git add heartbeat.txt
+          git commit -m "heartbeat $(date -u +%F)"
+          git push
